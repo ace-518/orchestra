@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Little Orchestra</title>
+<meta name="claude:search" content="A self-playing concert stage where a pianist and a violinist perform Pachelbel’s Canon on a loop. There are no controls; you watch and listen as notes float up from the instruments.">
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:inherit;margin:0}
+html,body{height:100%}
+body{background:#2a0e18;overflow:hidden;font-family:system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%}
+#panel{position:absolute;left:0;right:0;bottom:calc(8px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;align-items:center;gap:6px;color:#f3efe6;text-align:center;padding:0 12px}
+button{font:600 1rem system-ui,sans-serif;padding:12px 20px;border:0;border-radius:10px;background:#f3efe6;color:#2a0e18}
+#cam{position:relative;width:min(220px,55vw);display:none;border:2px solid #f3efe6;border-radius:8px;overflow:hidden}
+video{display:block;width:100%;transform:scaleX(-1)}
+.z{position:absolute;left:0;right:0;height:35%;font-size:12px;display:flex;justify-content:center;pointer-events:none;text-shadow:0 0 3px #000}
+#up{top:0;border-bottom:2px dashed #7fd1c7;align-items:flex-start}
+#down{bottom:0;border-top:2px dashed #e3a857;align-items:flex-end}
+</style>
+</head>
+<body>
+<canvas id="c" role="img" aria-label="A pianist and a violinist playing on a stage"></canvas>
+<div id="panel"><div id="status" role="status">Turn on the camera to conduct the band</div>
+<div id="cam"><video id="v" playsinline muted></video><div class="z" id="up">Fists here: play</div><div class="z" id="down">Fists here: stop</div></div>
+<button id="btn">Turn on camera</button></div>
+<script>
+const cv=document.getElementById('c'),g=cv.getContext('2d'),$=id=>document.getElementById(id);
+let ac,out;
+const CH=[[50,62,66,69],[45,61,64,69],[47,59,62,66],[42,57,61,66],[43,55,59,62],[38,54,57,62],[43,55,59,62],[45,57,61,64]];
+const SLOW=[[78,76,74,73,71,69,71,73],[74,73,71,69,67,66,67,64]];
+const FAST=[74,78,81,79,78,74,78,76,74,71,74,81,79,83,81,79];
+const BEAT=60/66,song=[];
+for(let c=0;c<4;c++)CH.forEach((ch,i)=>{
+  const b=c*16+i*2;
+  [ch[0],ch[1],ch[2],ch[3]].forEach((m,k)=>song.push({b:b+k/2,m,d:.5,p:1}));
+  if(c===2)[0,1].forEach(k=>song.push({b:b+k,m:FAST[i*2+k],d:1}));
+  else song.push({b,m:SLOW[c===1?1:0][i],d:2});
+});
+song.sort((a,b)=>a.b-b.b);
+const freq=m=>440*2**((m-69)/12);
+function sound(n,t){
+  const d=n.d*BEAT,env=ac.createGain(),f=ac.createBiquadFilter(),end=t+(n.p?1.4:d+.3);
+  f.type='lowpass';f.frequency.value=n.p?3200:2200;f.connect(env);env.connect(out);
+  env.gain.setValueAtTime(0,t);
+  if(n.p){env.gain.linearRampToValueAtTime(.16,t+.008);env.gain.exponentialRampToValueAtTime(.001,end)}
+  else{env.gain.linearRampToValueAtTime(.07,t+.15);env.gain.setValueAtTime(.07,t+d);env.gain.linearRampToValueAtTime(0,end)}
+  (n.p?[['triangle',0]]:[['sawtooth',-7],['sawtooth',7]]).forEach(([type,det])=>{
+    const o=ac.createOscillator();o.type=type;o.frequency.value=freq(n.m);o.detune.value=det;
+    o.connect(f);o.start(t);o.stop(end+.05);
+  });
+}
+let i=0,pos=0,playing=false,last=0,pHit=0,bow=0,bowDir=1,floats=[],W,H,rec,seen=-1;
+function newBus(){out=ac.createDynamicsCompressor();out.connect(ac.destination)}
+function setPlaying(on){
+  if(on===playing)return;
+  playing=on;
+  if(on){ac.resume()}else{out.disconnect();newBus()}
+  $('status').textContent=on?'Playing. Lower both fists to stop':'Stopped. Raise both fists to play';
+}
+$('btn').onclick=async()=>{
+  $('btn').disabled=true;
+  try{
+    if(!ac){ac=new (window.AudioContext||window.webkitAudioContext)();newBus()}
+    ac.resume();
+    sound({m:74,d:.5,p:1},ac.currentTime+.05); // chime so you know sound works
+    $('status').textContent='Starting camera and hand tracking…';
+    const v=$('v');
+    if(!v.srcObject)v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+    await v.play();$('cam').style.display='block';
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FilesetResolver,GestureRecognizer}=await import(base+'/vision_bundle.mjs');
+    rec=await GestureRecognizer.createFromOptions(await FilesetResolver.forVisionTasks(base+'/wasm'),{
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task'},
+      runningMode:'VIDEO',numHands:2});
+    $('btn').hidden=true;$('status').textContent='Raise both fists to the top to play';
+  }catch(e){
+    $('btn').disabled=false;
+    $('status').textContent='Couldn’t start: '+e.message+'. Allow the camera, check your internet and try again.';
+  }
+};
+function hands(){
+  const v=$('v');
+  if(!rec||v.currentTime===seen)return;
+  seen=v.currentTime;
+  const r=rec.recognizeForVideo(v,performance.now());
+  const fists=r.landmarks.filter((h,k)=>r.gestures[k][0].categoryName==='Closed_Fist').map(h=>h[9].y);
+  if(fists.length<2)return; // open hands move freely
+  if(fists.every(y=>y<.35))setPlaying(true);
+  else if(fists.every(y=>y>.65))setPlaying(false);
+}
+function size(){const r=devicePixelRatio||1;W=cv.clientWidth;H=cv.clientHeight;cv.width=W*r;cv.height=H*r;g.setTransform(r,0,0,r,0,0)}
+addEventListener('resize',size);size();
+const box=(x,y,w,h,c)=>{g.fillStyle=c;g.fillRect(x,y,w,h)};
+const shape=(c,p)=>{g.fillStyle=c;g.beginPath();p.forEach(([x,y],k)=>k?g.lineTo(x,y):g.moveTo(x,y));g.fill()};
+const dot=(x,y,r,c)=>{g.fillStyle=c;g.beginPath();g.arc(x,y,r,0,7);g.fill()};
+const line=(c,w,p)=>{g.strokeStyle=c;g.lineWidth=w;g.lineCap='round';g.beginPath();p.forEach(([x,y],k)=>k?g.lineTo(x,y):g.moveTo(x,y));g.stroke()};
+
+function frame(ms){
+  requestAnimationFrame(frame);
+  const dt=Math.min((ms-last)/1000||0,.1);last=ms;
+  hands();
+  if(playing){
+    pos+=dt;
+    for(;;){
+      const n=song[i%song.length],t=(Math.floor(i/song.length)*64+n.b)*BEAT;
+      if(t>pos)break;
+      sound(n,ac.currentTime+.02);
+      if(n.p)pHit=1;else bowDir*=-1;
+      floats.push({x:n.p?-95:105,y:-130,a:1,c:n.p?'#7fd1c7':'#e3a857',s:(Math.random()-.5)*20});
+      i++;
+    }
+  }
+  pHit*=.9;bow+=(bowDir*14-bow)*Math.min(1,dt*3);
+
+  const floor=H*.42,u=Math.min(W/400,H/520);
+  box(0,0,W,floor,'#4a1726');
+  for(let x=0;x<W;x+=44)box(x,0,18,floor,'#5c1f30');
+  box(0,floor,W,H-floor,'#a9713f');
+  for(let y=floor+14;y<H;y+=22)box(0,y,W,2,'#8f5c31');
+  const glow=g.createRadialGradient(W/2,floor,10,W/2,floor,230*u);
+  glow.addColorStop(0,'rgba(255,230,180,.35)');glow.addColorStop(1,'rgba(255,230,180,0)');
+  box(0,0,W,H,glow);
+  for(const x of [0,W-36*u])box(x,0,36*u,H*.8,'#7d1f2e');
+  box(0,0,W,28*u,'#7d1f2e');
+
+  g.save();g.translate(W/2,floor+34*u);g.scale(u,u);
+  // grand piano
+  const k='#0e0e14';
+  shape(k,[[-185,-70],[-165,-135],[-75,-70]]);
+  box(-185,-70,120,26,k);box(-178,-44,7,44,k);box(-90,-44,7,44,k);box(-70,-55,20,9,'#f3efe6');
+  // pianist
+  box(-42,-30,34,6,k);box(-27,-24,5,24,k);
+  line('#1d2440',10,[[-22,-32],[-48,-30],[-50,0]]);
+  box(-36,-78,22,48,'#2b3a5c');dot(-27,-92+pHit*3,13,'#e8b995');dot(-24,-97+pHit*3,11,'#2e1d14');
+  line('#2b3a5c',8,[[-28,-70],[-44,-54],[-59,-58+pHit*7]]);dot(-60,-57+pHit*7,4,'#e8b995');
+  // violinist
+  const sway=Math.sin(pos*1.1)*3;
+  line('#1d2440',9,[[98,-42],[94,0]]);line('#1d2440',9,[[112,-42],[118,0]]);
+  shape('#8a2f55',[[94,-88],[116,-88],[124,-36],[86,-36]]);
+  dot(105+sway,-104,13,'#c98f6b');dot(109+sway,-108,11,'#1b110c');
+  dot(78,-84,10,'#b5622b');dot(91,-88,8,'#b5622b');line('#3a2016',4,[[72,-82],[52,-76]]);
+  line('#8a2f55',8,[[98,-80],[72,-62],[60,-76]]);
+  line('#8a2f55',8,[[112,-80],[108,-62],[80+bow,-70+bow]]);
+  line('#f3efe6',2.5,[[62+bow,-106+bow],[92+bow,-62+bow]]);
+  floats=floats.filter(f=>f.a>0);
+  g.font='22px serif';
+  for(const f of floats){f.y-=40*dt;f.x+=f.s*dt;f.a-=dt*.45;g.globalAlpha=Math.max(f.a,0);g.fillStyle=f.c;g.fillText('♪',f.x,f.y)}
+  g.globalAlpha=1;g.restore();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
